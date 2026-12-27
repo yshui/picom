@@ -50,6 +50,18 @@ commands_for_window_body(struct layer *layer, struct backend_command *cmd_base,
 			pixman_region32_subtract(&cmd->opaque_region, &cmd->opaque_region,
 			                         frame_region);
 		}
+	} else if (mode == WMODE_TRANS && layer->opacity == 1.0 && !force_blend &&
+	           pixman_region32_not_empty(&w->opaque_region)) {
+		// The window has an alpha channel, but the client told us part of
+		// it is opaque via _NET_WM_OPAQUE_REGION. This lets us skip
+		// rendering whatever is below that part of the window, which
+		// includes the background blur of this window.
+		pixman_region32_copy(&cmd->opaque_region, &w->opaque_region);
+		pixman_region32_translate(&cmd->opaque_region,
+		                          layer->window.origin.x + w->g.border_width,
+		                          layer->window.origin.y + w->g.border_width);
+		pixman_region32_intersect(&cmd->opaque_region, &cmd->opaque_region,
+		                          &cmd->target_mask);
 	}
 	if (layer->options.corner_radius > 0) {
 		// Scale is applied below, by region_scale.

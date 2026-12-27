@@ -314,6 +314,14 @@ static void win_update_properties(session_t *ps, struct win *w) {
 		pixman_region32_fini(&old_blur_region);
 	}
 
+	if (win_fetch_and_unset_property_stale(w, ps->atoms->a_NET_WM_OPAQUE_REGION)) {
+		// The opaque region doesn't affect rule matching, and doesn't
+		// change what the window looks like, so there is no need to set
+		// FACTOR_CHANGED or to damage the window. It is picked up the
+		// next time render commands are generated.
+		win_update_opaque_region(&ps->c, ps->atoms, w);
+	}
+
 	if (ps->o.track_leader &&
 	    (win_fetch_and_unset_property_stale(w, ps->atoms->aWM_CLIENT_LEADER) ||
 	     win_fetch_and_unset_property_stale(w, ps->atoms->aWM_TRANSIENT_FOR) ||
@@ -1179,6 +1187,8 @@ void win_on_client_update(session_t *ps, struct win *w) {
 	// never be read, and the whole window would be blurred instead of the
 	// requested region.
 	win_set_property_stale(w, ps->atoms->a_KDE_NET_WM_BLUR_BEHIND_REGION);
+	// Same for _NET_WM_OPAQUE_REGION, which is also set on the client window.
+	win_set_property_stale(w, ps->atoms->a_NET_WM_OPAQUE_REGION);
 
 	// Update everything related to conditions
 	win_set_flags(w, WIN_FLAGS_FACTOR_CHANGED);
@@ -1202,6 +1212,7 @@ void free_win_res(session_t *ps, struct win *w) {
 	pixman_region32_fini(&w->damaged);
 	pixman_region32_fini(&w->bounding_shape);
 	pixman_region32_fini(&w->blur_region);
+	pixman_region32_fini(&w->opaque_region);
 	// BadDamage may be thrown if the window is destroyed
 	x_set_error_action_ignore(&ps->c, xcb_damage_destroy(ps->c.c, w->damage));
 	free(w->name);
@@ -1269,6 +1280,7 @@ struct win *win_maybe_allocate(session_t *ps, struct wm_ref *cursor,
 	new->shadow_opacity = ps->o.shadow_opacity;
 	pixman_region32_init(&new->bounding_shape);
 	pixman_region32_init(&new->blur_region);
+	pixman_region32_init(&new->opaque_region);
 	new->blur_region_set = false;
 
 	xcb_generic_error_t *e;
@@ -1331,12 +1343,13 @@ struct win *win_maybe_allocate(session_t *ps, struct wm_ref *cursor,
 	win_set_flags(new, WIN_FLAGS_SIZE_STALE | WIN_FLAGS_POSITION_STALE |
 	                       WIN_FLAGS_PROPERTY_STALE | WIN_FLAGS_FACTOR_CHANGED);
 	xcb_atom_t init_stale_props[] = {
-	    ps->atoms->a_NET_WM_WINDOW_TYPE, ps->atoms->a_NET_WM_WINDOW_OPACITY,
-	    ps->atoms->a_NET_FRAME_EXTENTS,  ps->atoms->aWM_NAME,
-	    ps->atoms->a_NET_WM_NAME,        ps->atoms->aWM_CLASS,
-	    ps->atoms->aWM_WINDOW_ROLE,      ps->atoms->a_COMPTON_SHADOW,
-	    ps->atoms->aWM_CLIENT_LEADER,    ps->atoms->aWM_TRANSIENT_FOR,
-	    ps->atoms->a_NET_WM_STATE,       ps->atoms->a_KDE_NET_WM_BLUR_BEHIND_REGION,
+	    ps->atoms->a_NET_WM_WINDOW_TYPE,   ps->atoms->a_NET_WM_WINDOW_OPACITY,
+	    ps->atoms->a_NET_FRAME_EXTENTS,    ps->atoms->aWM_NAME,
+	    ps->atoms->a_NET_WM_NAME,          ps->atoms->aWM_CLASS,
+	    ps->atoms->aWM_WINDOW_ROLE,        ps->atoms->a_COMPTON_SHADOW,
+	    ps->atoms->aWM_CLIENT_LEADER,      ps->atoms->aWM_TRANSIENT_FOR,
+	    ps->atoms->a_NET_WM_STATE,         ps->atoms->a_KDE_NET_WM_BLUR_BEHIND_REGION,
+	    ps->atoms->a_NET_WM_OPAQUE_REGION,
 	};
 	win_set_properties_stale(new, init_stale_props, ARR_SIZE(init_stale_props));
 	c2_window_state_init(ps->c2_state, &new->c2_state);
@@ -1553,6 +1566,67 @@ void win_update_blur_region(struct x_connection *c, struct atom *atoms, struct w
 		          w->name, nrects_used);
 	} else if (was_set) {
 		log_debug("Blur region of window %#010x (%s) cleared", win_id(w), w->name);
+	}
+
+	free(reply);
+}
+
+/**
+ * Read _NET_WM_OPAQUE_REGION from a window's client.
+ *
+ * The property is a list of (x, y, width, height) rectangles relative to the
+ * client window. They are stored relative to the body of the toplevel window,
+ * so the position of the client window inside of its frame is accounted for
+ * here.
+ */
+void win_update_opaque_region(struct x_connection *c, struct atom *atoms, struct win *w) {
+	bool was_set = pixman_region32_not_empty(&w->opaque_region);
+	pixman_region32_clear(&w->opaque_region);
+
+	xcb_window_t client = win_client_id(w, /*fallback_to_self=*/true);
+	xcb_get_property_reply_t *reply = xcb_get_property_reply(
+	    c->c,
+	    xcb_get_property(c->c, 0, client, atoms->a_NET_WM_OPAQUE_REGION,
+	                     XCB_ATOM_CARDINAL, 0, 1024),
+	    NULL);
+
+	int nrects = 0;
+	if (reply && reply->type == XCB_ATOM_CARDINAL && reply->format == 32) {
+		nrects = xcb_get_property_value_length(reply) / 16;
+	}
+
+	ivec2 client_offset = {};
+	if (nrects > 0 && client != win_id(w)) {
+		// The client window was reparented into a frame by the WM.
+		auto r = xcb_translate_coordinates_reply(
+		    c->c, xcb_translate_coordinates(c->c, client, win_id(w), 0, 0), NULL);
+		if (r) {
+			client_offset = (ivec2){.x = r->dst_x, .y = r->dst_y};
+			free(r);
+		} else {
+			// The client is probably gone.
+			nrects = 0;
+		}
+	}
+
+	uint32_t *data = nrects > 0 ? xcb_get_property_value(reply) : NULL;
+	for (int i = 0; i < nrects; i++) {
+		uint32_t *rect = &data[i * 4];
+		// Rectangles outside of these bounds cannot be valid, and would
+		// overflow when converted.
+		if (rect[0] > INT16_MAX || rect[1] > INT16_MAX || rect[2] == 0 ||
+		    rect[2] > UINT16_MAX || rect[3] == 0 || rect[3] > UINT16_MAX) {
+			continue;
+		}
+		pixman_region32_union_rect(
+		    &w->opaque_region, &w->opaque_region, (int)rect[0] + client_offset.x,
+		    (int)rect[1] + client_offset.y, rect[2], rect[3]);
+	}
+	if (pixman_region32_not_empty(&w->opaque_region)) {
+		log_debug("Opaque region of window %#010x (%s): %d rects", win_id(w),
+		          w->name, pixman_region32_n_rects(&w->opaque_region));
+	} else if (was_set) {
+		log_debug("Opaque region of window %#010x (%s) cleared", win_id(w), w->name);
 	}
 
 	free(reply);
