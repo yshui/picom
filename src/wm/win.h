@@ -137,6 +137,10 @@ struct win {
 	/// Custom blur region from _KDE_NET_WM_BLUR_BEHIND_REGION.
 	region_t blur_region;
 	bool blur_region_set;
+	/// Region the client declares to be opaque, from _NET_WM_OPAQUE_REGION.
+	/// Relative to the top left corner of the window body, i.e. excluding
+	/// the window border. Empty if the client didn't set the property.
+	region_t opaque_region;
 	/// Window flags. Definitions above.
 	uint64_t flags;
 	/// Cached width/height of the window including border.
@@ -547,6 +551,7 @@ void win_on_win_size_change(struct win *w, int shadow_offset_x, int shadow_offse
 void win_update_bounding_shape(struct x_connection *c, struct win *w,
                                bool detect_rounded_corners);
 void win_update_blur_region(struct x_connection *c, struct atom *atoms, struct win *w);
+void win_update_opaque_region(struct x_connection *c, struct atom *atoms, struct win *w);
 bool win_update_prop_fullscreen(struct x_connection *c, const struct atom *atoms,
                                 struct win *w);
 
